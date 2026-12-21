@@ -85,13 +85,13 @@ class WorkerSnapshot:
 
 @dataclass
 class DownloadConfig:
-    initial_connections: int = 4
+    initial_connections: int = 8
     min_connections: int = 1
     max_connections: int = 16
     adaptive_enabled: bool = True
     segment_size_bytes: int = 0  # 0 = Auto dynamic sizing based on file size
-    read_buffer_bytes: int = 256 * 1024  # 256 KiB stream reads
-    checkpoint_interval_bytes: int = 512 * 1024  # Flush SQLite progress every 512 KiB
+    read_buffer_bytes: int = 512 * 1024  # 512 KiB stream reads
+    checkpoint_interval_bytes: int = 4 * 1024 * 1024  # Flush SQLite progress every 4 MiB
     connect_timeout: float = 15.0
     read_timeout: float = 20.0
     stall_timeout: float = 12.0
@@ -120,6 +120,7 @@ class AppSettings:
     desktop_notifications: bool = True
     auto_categorize_folders: bool = False
     cookies_from_browser: str = "none"  # none | chrome | edge | firefox | brave
+    last_acknowledged_version: str = ""
 
 
 @dataclass

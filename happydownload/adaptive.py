@@ -36,7 +36,7 @@ class TokenBucketLimiter:
             return self._rate_bps
 
     def acquire(self, num_bytes: int, stop_event: Optional[threading.Event] = None) -> None:
-        if num_bytes <= 0:
+        if num_bytes <= 0 or self._rate_bps <= 0:
             return
         while True:
             if stop_event and stop_event.is_set():
@@ -48,7 +48,7 @@ class TokenBucketLimiter:
                 now = time.monotonic()
                 elapsed = max(0.0, now - self._last)
                 self._last = now
-                burst = max(float(rate), 256 * 1024.0)
+                burst = max(float(rate), float(num_bytes), 512 * 1024.0)
                 self._tokens = min(burst, self._tokens + elapsed * rate)
                 if self._tokens >= num_bytes:
                     self._tokens -= num_bytes
@@ -182,7 +182,7 @@ class AdaptiveController:
                 )
                 return self.target_connections
 
-            eval_interval = 4.0
+            eval_interval = 2.5
             if now - self._last_eval_time < eval_interval:
                 return self.target_connections
 
@@ -231,12 +231,16 @@ class AdaptiveController:
             ratio = (win_bps - prev) / max(1.0, prev)
 
             if self._last_action == "up":
-                if ratio >= 0.06:
+                if ratio >= 0.05:
                     # Scaling up helped! Continue probing upward
                     self._plateau_count = 0
                     if self.target_connections < self.max_connections:
                         old = self.target_connections
-                        step = 2 if (ratio >= 0.25 and old < 8 and old + 2 <= self.max_connections) else 1
+                        step = (
+                            4
+                            if (ratio >= 0.25 and old < 12 and old + 4 <= self.max_connections)
+                            else (2 if old < 16 and old + 2 <= self.max_connections else 1)
+                        )
                         self.target_connections = min(self.max_connections, old + step)
                         self._last_action = "up"
                         self.reason = (
@@ -245,13 +249,13 @@ class AdaptiveController:
                     else:
                         self._last_action = "hold"
                         self.reason = f"Max {self.target_connections} connections active ({win_bps / (1024 * 1024):.2f} MB/s)"
-                elif ratio < -0.10:
+                elif ratio < -0.15:
                     # Adding connections hurt throughput (slow-link TCP contention) -> step back!
                     old = self.target_connections
                     self.target_connections = max(self.min_connections, old - 1)
                     self._last_action = "hold"
                     self._plateau_count = 0
-                    self._cooldown_until = now + 15.0
+                    self._cooldown_until = now + 8.0
                     self.reason = (
                         f"Link saturated — settled at optimal {self.target_connections} connections"
                     )
@@ -260,7 +264,7 @@ class AdaptiveController:
                     self._plateau_count += 1
                     if self._plateau_count >= 2:
                         self._last_action = "hold"
-                        self._cooldown_until = now + 20.0
+                        self._cooldown_until = now + 12.0
                         self.reason = (
                             f"Observed max throughput (~{max(win_bps, self.peak_bps) / (1024 * 1024):.2f} MB/s) at {self.target_connections} connections"
                         )

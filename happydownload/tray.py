@@ -10,6 +10,8 @@ import threading
 import webbrowser
 from typing import Callable, Optional
 
+from . import __author__, __version__
+
 WM_DESTROY = 0x0002
 WM_COMMAND = 0x0111
 WM_USER = 0x0400
@@ -196,7 +198,7 @@ def _run_win32_tray(
         # IMAGE_ICON = 1, LR_LOADFROMFILE = 0x0010
         custom_icon = user32.LoadImageW(None, ico_path, 1, 0, 0, 0x0010)
     nid.hIcon = custom_icon or user32.LoadIconW(None, ctypes.cast(IDI_APPLICATION, wintypes.LPCWSTR))
-    nid.szTip = "Happydownload v2.0.0 — Adaptive Downloader (by Aswin Lal S Y)"
+    nid.szTip = f"Happydownload v{__version__} — Adaptive Downloader (by {__author__})"[:127]
     shell32.Shell_NotifyIconW(NIM_ADD, ctypes.byref(nid))
 
     msg = wintypes.MSG()

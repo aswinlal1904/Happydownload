@@ -159,14 +159,15 @@ class PartFileHandlePool:
                 raise IOError(f"Short write to {self.part_path} at offset {offset}")
             written += n
 
-    def flush_thread_handle(self) -> None:
+    def flush_thread_handle(self, sync: bool = False) -> None:
         fh = getattr(self._local, "fh", None)
         if fh is not None and not fh.closed:
             fh.flush()
-            try:
-                os.fsync(fh.fileno())
-            except OSError:
-                pass
+            if sync:
+                try:
+                    os.fsync(fh.fileno())
+                except OSError:
+                    pass
 
     def close_all(self) -> None:
         with self._lock:
@@ -259,8 +260,10 @@ class SegmentStore:
             segments.append(Segment(0, 0, end_byte, 0, SegmentStatus.PENDING))
         else:
             if segment_size_bytes <= 0:
-                if total_bytes < 64 * 1024 * 1024:
-                    seg_size = 2 * 1024 * 1024
+                if total_bytes < 4 * 1024 * 1024:
+                    seg_size = max(512 * 1024, min(2 * 1024 * 1024, total_bytes // 4 if total_bytes >= 2 * 1024 * 1024 else total_bytes))
+                elif total_bytes < 64 * 1024 * 1024:
+                    seg_size = max(512 * 1024, min(2 * 1024 * 1024, total_bytes // 16))
                 elif total_bytes < 1024 * 1024 * 1024:
                     seg_size = 8 * 1024 * 1024
                 elif total_bytes < 20 * 1024 * 1024 * 1024:
@@ -747,6 +750,7 @@ class DownloadStore:
                 "desktop_notifications": settings.desktop_notifications,
                 "auto_categorize_folders": settings.auto_categorize_folders,
                 "cookies_from_browser": settings.cookies_from_browser,
+                "last_acknowledged_version": settings.last_acknowledged_version,
             }
         )
         with self._lock, self._conn:

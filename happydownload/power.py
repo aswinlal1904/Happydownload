@@ -4,12 +4,14 @@ from __future__ import annotations
 
 import ctypes
 from datetime import datetime
+import os
 import re
 import subprocess
 import sys
 import threading
 from typing import Optional
-from urllib.parse import urlparse
+from urllib.parse import quote, urlparse
+from xml.sax.saxutils import escape as xml_escape
 
 ES_CONTINUOUS = 0x80000000
 ES_SYSTEM_REQUIRED = 0x00000001
@@ -121,19 +123,81 @@ def extract_download_url_candidate(text: Optional[str]) -> Optional[str]:
     return candidate
 
 
+def _resolve_static_asset(filename: str) -> Optional[str]:
+    """Locate a bundled static asset (e.g. logo.png, favicon.ico) in source, pip, or frozen .exe."""
+    candidates = [
+        os.path.join(os.path.dirname(os.path.abspath(__file__)), "static", filename),
+    ]
+    meipass = getattr(sys, "_MEIPASS", None)
+    if meipass:
+        candidates.append(os.path.join(meipass, "happydownload", "static", filename))
+    for path in candidates:
+        if os.path.isfile(path):
+            return os.path.abspath(path)
+    return None
+
+
+def _path_to_file_uri(path: str) -> str:
+    norm = os.path.abspath(path).replace("\\", "/")
+    if len(norm) >= 2 and norm[1] == ":":
+        drive = norm[:2]
+        rest = quote(norm[2:], safe="/")
+        return f"file:///{drive}{rest}"
+    return f"file://{quote(norm, safe='/')}"
+
+
 def show_desktop_notification(title: str, message: str) -> None:
-    """Display a non-blocking Windows balloon notification when a download completes."""
+    """Display a non-blocking Windows Toast notification with the Happydownload logo."""
     if sys.platform != "win32":
         return
+    xml_title = xml_escape(title[:80])
+    xml_msg = xml_escape(message[:200])
     safe_title = title.replace("'", "''")[:80]
     safe_msg = message.replace("'", "''")[:200]
+
+    logo_png = _resolve_static_asset("logo.png")
+    favicon_ico = _resolve_static_asset("favicon.ico")
+    logo_uri_xml = xml_escape(_path_to_file_uri(logo_png)) if logo_png else ""
+    img_node = f'<image placement="appLogoOverride" src="{logo_uri_xml}"/>' if logo_uri_xml else ""
+    toast_xml = (
+        '<toast>'
+        '<visual>'
+        '<binding template="ToastGeneric">'
+        f'{img_node}'
+        f'<text>{xml_title}</text>'
+        f'<text>{xml_msg}</text>'
+        '</binding>'
+        '</visual>'
+        '</toast>'
+    )
+    toast_xml_ps = toast_xml.replace("'", "''")
+    ico_ps = favicon_ico.replace("'", "''") if favicon_ico else ""
+
+    icon_setup = (
+        f"if (Test-Path '{ico_ps}') {{ $n.Icon = New-Object System.Drawing.Icon('{ico_ps}') }} "
+        "else { $n.Icon = [System.Drawing.SystemIcons]::Information }; "
+        if ico_ps
+        else "$n.Icon = [System.Drawing.SystemIcons]::Information; "
+    )
+
     ps_script = (
+        "try { "
+        "[Windows.UI.Notifications.ToastNotificationManager, Windows.UI.Notifications, ContentType = WindowsRuntime] | Out-Null; "
+        "[Windows.Data.Xml.Dom.XmlDocument, Windows.Data.Xml.Dom.XmlDocument, ContentType = WindowsRuntime] | Out-Null; "
+        "$xml = New-Object Windows.Data.Xml.Dom.XmlDocument; "
+        f"$xml.LoadXml('{toast_xml_ps}'); "
+        "$toast = [Windows.UI.Notifications.ToastNotification]::new($xml); "
+        "$appId = '{1AC14E77-02E7-4E5D-B744-2EB1AE5198B7}\\WindowsPowerShell\\v1.0\\powershell.exe'; "
+        "[Windows.UI.Notifications.ToastNotificationManager]::CreateToastNotifier($appId).Show($toast); "
+        "} catch { "
         "Add-Type -AssemblyName System.Windows.Forms; "
+        "Add-Type -AssemblyName System.Drawing; "
         "$n = New-Object System.Windows.Forms.NotifyIcon; "
-        "$n.Icon = [System.Drawing.SystemIcons]::Information; "
+        f"{icon_setup}"
         "$n.Visible = $true; "
         f"$n.ShowBalloonTip(5000, '{safe_title}', '{safe_msg}', [System.Windows.Forms.ToolTipIcon]::Info); "
-        "Start-Sleep -Seconds 6; $n.Dispose()"
+        "Start-Sleep -Seconds 6; $n.Dispose() "
+        "}"
     )
     try:
         subprocess.Popen(

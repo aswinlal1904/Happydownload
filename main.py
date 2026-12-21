@@ -11,18 +11,29 @@ import sys
 import time
 import webbrowser
 
-from happydownload import __author__, __version__
+from happydownload import RELEASE_HIGHLIGHTS, __author__, __version__
 from happydownload.engine import DownloadManager
 from happydownload.models import DownloadStatus
 from happydownload.server import create_server
 from happydownload.tray import start_tray_icon
 
 
+def _is_installed_package_dir(path: str) -> bool:
+    norm = os.path.abspath(path).lower().replace("\\", "/")
+    return "/site-packages/" in norm or "/dist-packages/" in norm or norm.endswith(("/site-packages", "/dist-packages"))
+
+
 def _default_dirs() -> tuple[str, str]:
     if getattr(sys, "frozen", False):
         base_dir = os.path.dirname(os.path.abspath(sys.executable))
-    else:
-        base_dir = os.path.dirname(os.path.abspath(__file__))
+        return os.path.join(base_dir, "data"), os.path.join(base_dir, "downloads")
+    if _is_installed_package_dir(__file__):
+        home = os.path.expanduser("~")
+        local_app = os.environ.get("LOCALAPPDATA") or home
+        data_dir = os.path.join(local_app, "Happydownload", "data")
+        downloads_dir = os.path.join(home, "Downloads", "Happydownload")
+        return data_dir, downloads_dir
+    base_dir = os.path.dirname(os.path.abspath(__file__))
     data_dir = os.path.join(base_dir, "data")
     downloads_dir = os.path.join(base_dir, "downloads")
     return data_dir, downloads_dir
@@ -126,6 +137,12 @@ def run_cli_download(args: argparse.Namespace) -> int:
     data_dir, default_dl_dir = _default_dirs()
     dest_dir = args.dest or default_dl_dir
     manager = DownloadManager(data_dir=args.data_dir or data_dir, default_download_dir=dest_dir)
+    if manager.settings.last_acknowledged_version != __version__:
+        print(f"Updated to Happydownload v{__version__} (by {__author__}) — What's New:")
+        for item in RELEASE_HIGHLIGHTS:
+            print(f"  - {item}")
+        print()
+        manager.acknowledge_version(__version__)
     try:
         task = manager.create_download(
             url=args.url,

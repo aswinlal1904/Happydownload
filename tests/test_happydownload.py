@@ -73,8 +73,9 @@ class MockMovieHandler(BaseHTTPRequestHandler):
             self.end_headers()
             return
         if srv.mode == "redirect_expiring" and self.path == "/movie.mkv":
+            tok = "v2" if not srv.token_valid else "v1"
             self.send_response(HTTPStatus.FOUND)
-            self.send_header("Location", "/cdn/movie.mkv?token=v1")
+            self.send_header("Location", f"/cdn/movie.mkv?token={tok}")
             self.send_header("Content-Length", "0")
             self.end_headers()
             return
@@ -148,6 +149,7 @@ class MockMovieHandler(BaseHTTPRequestHandler):
             # Simulate sudden TCP disconnect mid-stream after sending part of chunk
             self.wfile.write(chunk[: len(chunk) // 3])
             self.wfile.flush()
+            self.close_connection = True
             self.connection.close()
             return
 
@@ -930,6 +932,97 @@ class TestHappydownload(unittest.TestCase):
             mgr.shutdown()
             srv.shutdown()
             srv.server_close()
+
+    def test_high_speed_defaults_flush_and_limiter_fast_path(self) -> None:
+        from happydownload.adaptive import TokenBucketLimiter
+        from happydownload.models import DownloadConfig
+
+        cfg = DownloadConfig()
+        self.assertEqual(cfg.initial_connections, 8)
+        self.assertEqual(cfg.read_buffer_bytes, 512 * 1024)
+        self.assertEqual(cfg.checkpoint_interval_bytes, 4 * 1024 * 1024)
+
+        limiter = TokenBucketLimiter(0)
+        limiter.acquire(1024 * 1024)
+
+        part_path = os.path.join(self.tmp, "speed.part")
+        pool = PartFileHandlePool(part_path, 2 * 1024 * 1024)
+        try:
+            pool.write_at(0, b"x" * 4096)
+            pool.flush_thread_handle(sync=False)
+            pool.flush_thread_handle(sync=True)
+        finally:
+            pool.close_all()
+        self.assertTrue(os.path.exists(part_path))
+
+    def test_notification_logo_assets_and_pip_package_dir_detection(self) -> None:
+        import main as app_main
+        from happydownload.power import _resolve_static_asset
+
+        logo = _resolve_static_asset("logo.png")
+        favicon = _resolve_static_asset("favicon.ico")
+        self.assertIsNotNone(logo)
+        self.assertIsNotNone(favicon)
+        assert logo is not None and favicon is not None
+        self.assertTrue(os.path.isfile(logo))
+        self.assertTrue(os.path.isfile(favicon))
+
+        self.assertTrue(app_main._is_installed_package_dir(r"C:\Python\Lib\site-packages\main.py"))
+        self.assertTrue(app_main._is_installed_package_dir("/usr/local/lib/python3.12/dist-packages/main.py"))
+        self.assertFalse(app_main._is_installed_package_dir(r"D:\Download\main.py"))
+
+    def test_version_acknowledgement_shows_once_per_version(self) -> None:
+        from happydownload import __version__
+
+        mgr1 = self._new_manager()
+        api_srv = create_server(mgr1, host="127.0.0.1", port=0)
+        threading.Thread(target=api_srv.serve_forever, daemon=True).start()
+        try:
+            base = f"http://127.0.0.1:{api_srv.server_address[1]}"
+            with urllib.request.urlopen(f"{base}/api/info", timeout=10.0) as resp:
+                info1 = json.loads(resp.read().decode("utf-8"))
+            self.assertEqual(info1["version"], __version__)
+            self.assertTrue(info1["show_whats_new"])
+            self.assertGreater(len(info1["release_highlights"]), 0)
+
+            req = urllib.request.Request(
+                f"{base}/api/version/acknowledge",
+                data=b"{}",
+                headers={"Content-Type": "application/json"},
+                method="POST",
+            )
+            with urllib.request.urlopen(req, timeout=10.0) as resp:
+                ack_res = json.loads(resp.read().decode("utf-8"))
+            self.assertTrue(ack_res["ok"])
+            self.assertEqual(ack_res["acknowledged_version"], __version__)
+
+            with urllib.request.urlopen(f"{base}/api/info", timeout=10.0) as resp:
+                info2 = json.loads(resp.read().decode("utf-8"))
+            self.assertFalse(info2["show_whats_new"])
+            self.assertEqual(info2["last_acknowledged_version"], __version__)
+        finally:
+            api_srv.shutdown()
+            api_srv.server_close()
+            mgr1.shutdown()
+
+        # Re-open manager on the same data_dir to confirm persistence across restarts
+        mgr2 = self._new_manager()
+        try:
+            self.assertEqual(mgr2.settings.last_acknowledged_version, __version__)
+            # Simulate an upgrade from an older acknowledged version
+            mgr2.acknowledge_version("2.0.0")
+            api_srv2 = create_server(mgr2, host="127.0.0.1", port=0)
+            threading.Thread(target=api_srv2.serve_forever, daemon=True).start()
+            try:
+                base2 = f"http://127.0.0.1:{api_srv2.server_address[1]}"
+                with urllib.request.urlopen(f"{base2}/api/info", timeout=10.0) as resp:
+                    info3 = json.loads(resp.read().decode("utf-8"))
+                self.assertTrue(info3["show_whats_new"])
+            finally:
+                api_srv2.shutdown()
+                api_srv2.server_close()
+        finally:
+            mgr2.shutdown()
 
 
 if __name__ == "__main__":

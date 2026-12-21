@@ -10,6 +10,7 @@ import os
 import shutil
 import subprocess
 import sys
+import threading
 import time
 from typing import Any, Dict, Optional
 from urllib.parse import urlparse
@@ -56,31 +57,201 @@ def _disk_info(path: str) -> Dict[str, Any]:
         return {"path": target, "free_bytes": 0, "total_bytes": 0, "filesystem": None}
 
 
-def _pick_folder_native(initial_dir: str) -> Optional[str]:
-    """Open native folder picker in an isolated OS dialog (works in both Python and frozen .exe)."""
-    if sys.platform == "win32":
-        safe_init = (initial_dir or "").replace("'", "''")
-        ps_code = (
-            "Add-Type -AssemblyName System.Windows.Forms; "
-            "$f = New-Object System.Windows.Forms.FolderBrowserDialog; "
-            "$f.Description = 'Select Download Folder'; "
-            "$f.ShowNewFolderButton = $true; "
-            f"if (Test-Path '{safe_init}') {{ $f.SelectedPath = '{safe_init}' }}; "
-            "$top = New-Object System.Windows.Forms.Form; $top.TopMost = $true; "
-            "if ($f.ShowDialog($top) -eq [System.Windows.Forms.DialogResult]::OK) { Write-Output $f.SelectedPath }"
-        )
+_PICKER_LOCK = threading.Lock()
+
+
+def _pick_folder_windows_modern(initial_dir: str) -> Optional[str]:
+    """Open the real modern Windows File Explorer folder picker via COM IFileOpenDialog."""
+    import ctypes
+    from ctypes import wintypes
+
+    class GUID(ctypes.Structure):
+        _fields_ = [
+            ("Data1", ctypes.c_uint32),
+            ("Data2", ctypes.c_uint16),
+            ("Data3", ctypes.c_uint16),
+            ("Data4", ctypes.c_ubyte * 8),
+        ]
+
+    CLSID_FileOpenDialog = GUID(
+        0xDC1C5A9C, 0xE88A, 0x4DDE,
+        (ctypes.c_ubyte * 8)(0xA5, 0xA1, 0x60, 0xF8, 0x2A, 0x20, 0xAE, 0xF7),
+    )
+    IID_IFileOpenDialog = GUID(
+        0xD57C7288, 0xD4AD, 0x4768,
+        (ctypes.c_ubyte * 8)(0xBE, 0x02, 0x9D, 0x96, 0x95, 0x32, 0xD9, 0x60),
+    )
+    IID_IShellItem = GUID(
+        0x43826D1E, 0xE718, 0x42EE,
+        (ctypes.c_ubyte * 8)(0xBC, 0x55, 0xA1, 0xE2, 0x61, 0xC3, 0x7B, 0xFE),
+    )
+
+    COINIT_APARTMENTTHREADED = 0x2
+    CLSCTX_INPROC_SERVER = 0x1
+    FOS_PICKFOLDERS = 0x20
+    FOS_FORCEFILESYSTEM = 0x40
+    FOS_PATHMUSTEXIST = 0x800
+    SIGDN_FILESYSPATH = 0x80058000
+    HRESULT_CANCELLED = 0x800704C7
+    WS_EX_TOPMOST = 0x00000008
+    WS_POPUP = 0x80000000
+    ASFW_ANY = 0xFFFFFFFF
+
+    result_holder: Dict[str, Any] = {"path": None, "error": None}
+
+    def _dialog_thread() -> None:
+        ole32 = ctypes.WinDLL("ole32", use_last_error=True)
+        shell32 = ctypes.WinDLL("shell32", use_last_error=True)
+        user32 = ctypes.WinDLL("user32", use_last_error=True)
+        kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+
+        ole32.CoInitializeEx.argtypes = [ctypes.c_void_p, wintypes.DWORD]
+        ole32.CoInitializeEx.restype = ctypes.c_long
+        ole32.CoUninitialize.argtypes = []
+        ole32.CoUninitialize.restype = None
+        ole32.CoCreateInstance.argtypes = [
+            ctypes.POINTER(GUID), ctypes.c_void_p, wintypes.DWORD,
+            ctypes.POINTER(GUID), ctypes.POINTER(ctypes.c_void_p),
+        ]
+        ole32.CoCreateInstance.restype = ctypes.c_long
+        ole32.CoTaskMemFree.argtypes = [ctypes.c_void_p]
+        ole32.CoTaskMemFree.restype = None
+
+        shell32.SHCreateItemFromParsingName.argtypes = [
+            ctypes.c_wchar_p, ctypes.c_void_p, ctypes.POINTER(GUID), ctypes.POINTER(ctypes.c_void_p),
+        ]
+        shell32.SHCreateItemFromParsingName.restype = ctypes.c_long
+
+        user32.AllowSetForegroundWindow.argtypes = [wintypes.DWORD]
+        user32.AllowSetForegroundWindow.restype = wintypes.BOOL
+        user32.SetForegroundWindow.argtypes = [wintypes.HWND]
+        user32.SetForegroundWindow.restype = wintypes.BOOL
+        user32.CreateWindowExW.argtypes = [
+            wintypes.DWORD, ctypes.c_wchar_p, ctypes.c_wchar_p, wintypes.DWORD,
+            ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int,
+            wintypes.HWND, wintypes.HMENU, wintypes.HINSTANCE, ctypes.c_void_p,
+        ]
+        user32.CreateWindowExW.restype = wintypes.HWND
+        user32.DestroyWindow.argtypes = [wintypes.HWND]
+        user32.DestroyWindow.restype = wintypes.BOOL
+        kernel32.GetModuleHandleW.argtypes = [ctypes.c_wchar_p]
+        kernel32.GetModuleHandleW.restype = wintypes.HINSTANCE
+
+        def _com_release(ptr: ctypes.c_void_p) -> None:
+            if ptr and ptr.value:
+                vtbl = ctypes.cast(
+                    ctypes.cast(ptr, ctypes.POINTER(ctypes.c_void_p)).contents,
+                    ctypes.POINTER(ctypes.c_void_p),
+                )
+                release_fn = ctypes.WINFUNCTYPE(ctypes.c_ulong, ctypes.c_void_p)(vtbl[2])
+                release_fn(ptr)
+
+        hr_init = ole32.CoInitializeEx(None, COINIT_APARTMENTTHREADED)
+        need_uninit = hr_init in (0, 1)
+        owner_hwnd = None
+        dlg_ptr = ctypes.c_void_p()
+        folder_item = ctypes.c_void_p()
+        result_item = ctypes.c_void_p()
+
         try:
-            proc = subprocess.run(
-                ["powershell", "-NoProfile", "-STA", "-WindowStyle", "Hidden", "-Command", ps_code],
-                capture_output=True,
-                text=True,
-                timeout=120,
-                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+            hr = ole32.CoCreateInstance(
+                ctypes.byref(CLSID_FileOpenDialog),
+                None,
+                CLSCTX_INPROC_SERVER,
+                ctypes.byref(IID_IFileOpenDialog),
+                ctypes.byref(dlg_ptr),
             )
-            chosen = proc.stdout.strip()
-            return chosen if chosen else None
-        except Exception:
-            return None
+            if hr != 0 or not dlg_ptr.value:
+                result_holder["error"] = f"CoCreateInstance failed: 0x{hr & 0xFFFFFFFF:08X}"
+                return
+
+            vtbl = ctypes.cast(
+                ctypes.cast(dlg_ptr, ctypes.POINTER(ctypes.c_void_p)).contents,
+                ctypes.POINTER(ctypes.c_void_p),
+            )
+            show_fn = ctypes.WINFUNCTYPE(ctypes.c_long, ctypes.c_void_p, wintypes.HWND)(vtbl[3])
+            set_options_fn = ctypes.WINFUNCTYPE(ctypes.c_long, ctypes.c_void_p, wintypes.DWORD)(vtbl[9])
+            get_options_fn = ctypes.WINFUNCTYPE(ctypes.c_long, ctypes.c_void_p, ctypes.POINTER(wintypes.DWORD))(vtbl[10])
+            set_folder_fn = ctypes.WINFUNCTYPE(ctypes.c_long, ctypes.c_void_p, ctypes.c_void_p)(vtbl[12])
+            set_title_fn = ctypes.WINFUNCTYPE(ctypes.c_long, ctypes.c_void_p, ctypes.c_wchar_p)(vtbl[17])
+            get_result_fn = ctypes.WINFUNCTYPE(ctypes.c_long, ctypes.c_void_p, ctypes.POINTER(ctypes.c_void_p))(vtbl[20])
+
+            opts = wintypes.DWORD(0)
+            if get_options_fn(dlg_ptr, ctypes.byref(opts)) == 0:
+                set_options_fn(dlg_ptr, opts.value | FOS_PICKFOLDERS | FOS_FORCEFILESYSTEM | FOS_PATHMUSTEXIST)
+
+            set_title_fn(dlg_ptr, "Select Download Folder")
+
+            # Walk up to an existing directory so Explorer opens directly at the current save location
+            start_dir = os.path.abspath(initial_dir) if initial_dir else ""
+            while start_dir and not os.path.isdir(start_dir):
+                parent = os.path.dirname(start_dir)
+                if parent == start_dir:
+                    start_dir = ""
+                    break
+                start_dir = parent
+            if start_dir:
+                hr_item = shell32.SHCreateItemFromParsingName(
+                    start_dir, None, ctypes.byref(IID_IShellItem), ctypes.byref(folder_item)
+                )
+                if hr_item == 0 and folder_item.value:
+                    set_folder_fn(dlg_ptr, folder_item)
+
+            user32.AllowSetForegroundWindow(ASFW_ANY)
+            owner_hwnd = user32.CreateWindowExW(
+                WS_EX_TOPMOST, "STATIC", "Happydownload", WS_POPUP,
+                0, 0, 0, 0, None, None, kernel32.GetModuleHandleW(None), None,
+            )
+            if owner_hwnd:
+                user32.SetForegroundWindow(owner_hwnd)
+
+            hr_show = show_fn(dlg_ptr, owner_hwnd)
+            if hr_show == 0:
+                if get_result_fn(dlg_ptr, ctypes.byref(result_item)) == 0 and result_item.value:
+                    item_vtbl = ctypes.cast(
+                        ctypes.cast(result_item, ctypes.POINTER(ctypes.c_void_p)).contents,
+                        ctypes.POINTER(ctypes.c_void_p),
+                    )
+                    get_display_name = ctypes.WINFUNCTYPE(
+                        ctypes.c_long, ctypes.c_void_p, wintypes.DWORD, ctypes.POINTER(ctypes.c_void_p)
+                    )(item_vtbl[5])
+                    psz = ctypes.c_void_p()
+                    if get_display_name(result_item, SIGDN_FILESYSPATH, ctypes.byref(psz)) == 0 and psz.value:
+                        try:
+                            result_holder["path"] = ctypes.wstring_at(psz.value)
+                        finally:
+                            ole32.CoTaskMemFree(psz)
+            elif (hr_show & 0xFFFFFFFF) != HRESULT_CANCELLED:
+                result_holder["error"] = f"IFileOpenDialog::Show failed: 0x{hr_show & 0xFFFFFFFF:08X}"
+        except Exception as exc:
+            result_holder["error"] = str(exc)
+        finally:
+            _com_release(result_item)
+            _com_release(folder_item)
+            _com_release(dlg_ptr)
+            if owner_hwnd:
+                try:
+                    user32.DestroyWindow(owner_hwnd)
+                except Exception:
+                    pass
+            if need_uninit:
+                ole32.CoUninitialize()
+
+    if not _PICKER_LOCK.acquire(blocking=False):
+        return None
+    try:
+        t = threading.Thread(target=_dialog_thread, daemon=True, name="happydl-folder-picker")
+        t.start()
+        t.join(timeout=180.0)
+        return result_holder["path"]
+    finally:
+        _PICKER_LOCK.release()
+
+
+def _pick_folder_native(initial_dir: str) -> Optional[str]:
+    """Open modern native File Explorer folder picker (COM IFileOpenDialog on Windows)."""
+    if sys.platform == "win32":
+        return _pick_folder_windows_modern(initial_dir)
 
     code = (
         "import tkinter as tk; from tkinter import filedialog; "
@@ -104,11 +275,64 @@ def _pick_folder_native(initial_dir: str) -> Optional[str]:
 def _open_in_explorer(dest_path: str, dest_dir: str) -> bool:
     try:
         if sys.platform == "win32":
-            if os.path.exists(dest_path):
-                subprocess.Popen(["explorer", "/select,", os.path.normpath(dest_path)])
-            elif os.path.exists(dest_dir):
-                os.startfile(dest_dir)
-            return True
+            norm_path = os.path.normpath(dest_path) if dest_path else ""
+            norm_dir = os.path.normpath(dest_dir) if dest_dir else ""
+            if norm_path and os.path.exists(norm_path):
+                # Prefer Shell COM SHOpenFolderAndSelectItems (reuses existing Explorer window & focuses it)
+                ok_holder = [False]
+
+                def _select_thread() -> None:
+                    import ctypes
+                    from ctypes import wintypes
+
+                    ole32 = ctypes.WinDLL("ole32", use_last_error=True)
+                    shell32 = ctypes.WinDLL("shell32", use_last_error=True)
+                    user32 = ctypes.WinDLL("user32", use_last_error=True)
+
+                    ole32.CoInitializeEx.argtypes = [ctypes.c_void_p, wintypes.DWORD]
+                    ole32.CoInitializeEx.restype = ctypes.c_long
+                    ole32.CoUninitialize.argtypes = []
+                    ole32.CoUninitialize.restype = None
+                    user32.AllowSetForegroundWindow.argtypes = [wintypes.DWORD]
+                    user32.AllowSetForegroundWindow.restype = wintypes.BOOL
+                    shell32.ILCreateFromPathW.argtypes = [ctypes.c_wchar_p]
+                    shell32.ILCreateFromPathW.restype = ctypes.c_void_p
+                    shell32.SHOpenFolderAndSelectItems.argtypes = [
+                        ctypes.c_void_p, wintypes.UINT, ctypes.c_void_p, wintypes.DWORD
+                    ]
+                    shell32.SHOpenFolderAndSelectItems.restype = ctypes.c_long
+                    shell32.ILFree.argtypes = [ctypes.c_void_p]
+                    shell32.ILFree.restype = None
+
+                    hr_init = ole32.CoInitializeEx(None, 0x2)
+                    need_uninit = hr_init in (0, 1)
+                    pidl = None
+                    try:
+                        user32.AllowSetForegroundWindow(0xFFFFFFFF)
+                        pidl = shell32.ILCreateFromPathW(norm_path)
+                        if pidl:
+                            hr = shell32.SHOpenFolderAndSelectItems(pidl, 0, None, 0)
+                            ok_holder[0] = (hr == 0)
+                    except Exception:
+                        ok_holder[0] = False
+                    finally:
+                        if pidl:
+                            shell32.ILFree(pidl)
+                        if need_uninit:
+                            ole32.CoUninitialize()
+
+                t = threading.Thread(target=_select_thread, daemon=True, name="happydl-open-explorer")
+                t.start()
+                t.join(timeout=5.0)
+                if ok_holder[0]:
+                    return True
+                # Fallback: NO space after /select,
+                subprocess.Popen(f'explorer.exe /select,"{norm_path}"')
+                return True
+            if norm_dir and os.path.exists(norm_dir):
+                os.startfile(norm_dir)
+                return True
+            return False
         elif sys.platform == "darwin":
             subprocess.Popen(["open", dest_dir])
             return True
@@ -204,13 +428,17 @@ class HappydownloadHandler(BaseHTTPRequestHandler):
         path = parsed.path
 
         if path == "/api/info":
-            from . import __author__
+            from . import RELEASE_HIGHLIGHTS, __author__
 
+            last_ack = self.manager.settings.last_acknowledged_version
             self._send_json(
                 HTTPStatus.OK,
                 {
                     "version": __version__,
                     "author": __author__,
+                    "release_highlights": list(RELEASE_HIGHLIGHTS),
+                    "last_acknowledged_version": last_ack,
+                    "show_whats_new": last_ack != __version__,
                     "default_download_dir": self.manager.default_download_dir,
                     "disk": _disk_info(self.manager.default_download_dir),
                     "settings": self.manager.get_settings(),
@@ -300,7 +528,7 @@ class HappydownloadHandler(BaseHTTPRequestHandler):
                     filename=body.get("filename") or None,
                     expected_sha256=body.get("expected_sha256") or None,
                     max_connections=int(body.get("max_connections") or 16),
-                    initial_connections=int(body.get("initial_connections") or 4),
+                    initial_connections=int(body.get("initial_connections") or 8),
                     adaptive_enabled=bool(body.get("adaptive_enabled", True)),
                     speed_limit_bps=int(body.get("speed_limit_bps") or 0),
                     custom_headers=body.get("custom_headers") or None,
@@ -404,6 +632,11 @@ class HappydownloadHandler(BaseHTTPRequestHandler):
                 body = self._read_json_body()
                 self.manager.dismiss_clipboard_candidate(body.get("url"))
                 self._send_json(HTTPStatus.OK, {"ok": True})
+                return
+
+            if path == "/api/version/acknowledge":
+                ack = self.manager.acknowledge_version(__version__)
+                self._send_json(HTTPStatus.OK, {"ok": True, "acknowledged_version": ack})
                 return
 
             # Action endpoints: /api/downloads/<id>/<action>

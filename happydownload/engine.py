@@ -14,6 +14,7 @@ import time
 import uuid
 from typing import Callable, Deque, Dict, List, Optional
 
+from . import __version__
 from .adaptive import AdaptiveController, TokenBucketLimiter
 from .extractor import ensure_ffmpeg, find_ffmpeg, get_capabilities, inspect_any_url
 from .hls import resolve_hls_media_playlist
@@ -638,7 +639,8 @@ class DownloadTask:
             "no_warnings": True,
             "noprogress": True,
             "outtmpl": out_tmpl,
-            "concurrent_fragment_downloads": max(1, min(8, rec.config.max_connections)),
+            "concurrent_fragment_downloads": max(1, min(16, rec.config.max_connections)),
+            "http_chunk_size": 10 * 1024 * 1024,
             "progress_hooks": [_hook],
             "merge_output_format": "mp4",
         }
@@ -1315,9 +1317,9 @@ class DownloadTask:
 
                     if (
                         bytes_since_checkpoint >= cfg.checkpoint_interval_bytes
-                        or now - last_checkpoint_time >= 1.5
+                        or now - last_checkpoint_time >= 2.5
                     ):
-                        part_pool.flush_thread_handle()
+                        part_pool.flush_thread_handle(sync=False)
                         seg_store.checkpoint_segment(seg.segment_id, seg.downloaded_bytes)
                         bytes_since_checkpoint = 0
                         last_checkpoint_time = now
@@ -1325,7 +1327,7 @@ class DownloadTask:
                     if seg.end_byte >= 0 and seg.is_complete:
                         break
 
-                part_pool.flush_thread_handle()
+                part_pool.flush_thread_handle(sync=True)
                 if self._stop_event.is_set():
                     force_close_stream = True
                     seg_store.checkpoint_segment(seg.segment_id, seg.downloaded_bytes, SegmentStatus.PENDING)
@@ -1349,27 +1351,29 @@ class DownloadTask:
                 # If mirrors exist and primary gave 404/fatal, attempt mirror failover before failing
                 if self.record.mirrors and self._refresh_final_url():
                     continue
-                part_pool.flush_thread_handle()
+                part_pool.flush_thread_handle(sync=True)
                 seg_store.checkpoint_segment(seg.segment_id, seg.downloaded_bytes, SegmentStatus.PENDING)
                 fatal_error.append(str(exc))
                 return False
 
             except LinkExpiredError as exc:
                 force_close_stream = True
-                part_pool.flush_thread_handle()
+                part_pool.flush_thread_handle(sync=True)
                 seg_store.checkpoint_segment(seg.segment_id, seg.downloaded_bytes)
-                if not self._refresh_final_url():
+                old_final = self.record.final_url
+                refreshed = self._refresh_final_url()
+                if not refreshed or self.record.final_url == old_final:
                     retries += 1
                     adaptive.report_error()
                     if retries > cfg.max_retries_per_segment:
                         fatal_error.append(f"Link refresh failed after {retries} attempts: {exc}")
                         return False
-                    self._stop_event.wait(min(20.0, 2.0 * retries))
+                    self._stop_event.wait(min(10.0, 0.5 * retries))
                 continue
 
             except ThrottleError as exc:
                 force_close_stream = True
-                part_pool.flush_thread_handle()
+                part_pool.flush_thread_handle(sync=True)
                 seg_store.checkpoint_segment(seg.segment_id, seg.downloaded_bytes)
                 adaptive.report_throttle()
                 retries += 1
@@ -1393,7 +1397,7 @@ class DownloadTask:
                 ssl.SSLError,
             ) as exc:
                 force_close_stream = True
-                part_pool.flush_thread_handle()
+                part_pool.flush_thread_handle(sync=True)
                 seg_store.checkpoint_segment(seg.segment_id, seg.downloaded_bytes)
                 adaptive.report_error()
                 retries += 1
@@ -1413,7 +1417,7 @@ class DownloadTask:
                 if stream is not None:
                     stream.close(force_close=force_close_stream)
 
-        part_pool.flush_thread_handle()
+        part_pool.flush_thread_handle(sync=True)
         seg_store.checkpoint_segment(seg.segment_id, seg.downloaded_bytes, SegmentStatus.PENDING)
         return False
 
@@ -1709,10 +1713,16 @@ class DownloadManager:
             }
         )
         if self.settings.desktop_notifications:
-            size_gb = (task.record.total_bytes or task.record.downloaded_bytes) / (1024 ** 3)
+            sz = float(task.record.total_bytes or task.record.downloaded_bytes or 0)
+            if sz >= 1024 ** 3:
+                size_label = f"{sz / (1024 ** 3):.2f} GB"
+            elif sz >= 1024 ** 2:
+                size_label = f"{sz / (1024 ** 2):.2f} MB"
+            else:
+                size_label = f"{sz / 1024:.1f} KB"
             show_desktop_notification(
                 "Happydownload Complete",
-                f"{task.record.filename} ({size_gb:.2f} GB)",
+                f"{task.record.filename} ({size_label})",
             )
 
     def _active_running_count(self) -> int:
@@ -1814,6 +1824,7 @@ class DownloadManager:
             "desktop_notifications": s.desktop_notifications,
             "auto_categorize_folders": s.auto_categorize_folders,
             "cookies_from_browser": s.cookies_from_browser,
+            "last_acknowledged_version": s.last_acknowledged_version,
         }
 
     def update_settings(self, patch: Dict[str, object]) -> Dict[str, object]:
@@ -1852,6 +1863,13 @@ class DownloadManager:
         self.store.save_settings(s)
         self._dispatch_queue()
         return self.get_settings()
+
+    def acknowledge_version(self, version: Optional[str] = None) -> str:
+        """Persist that the user has seen the post-install release acknowledgement for this version."""
+        ver = (version or __version__).strip()
+        self.settings.last_acknowledged_version = ver
+        self.store.save_settings(self.settings)
+        return ver
 
     def dismiss_clipboard_candidate(self, url: Optional[str] = None) -> None:
         target = url or self._clipboard_candidate
@@ -2058,7 +2076,7 @@ class DownloadManager:
         filename: Optional[str] = None,
         expected_sha256: Optional[str] = None,
         max_connections: int = 16,
-        initial_connections: int = 4,
+        initial_connections: int = 8,
         adaptive_enabled: bool = True,
         speed_limit_bps: int = 0,
         custom_headers: Optional[Dict[str, str]] = None,
@@ -2234,7 +2252,7 @@ class DownloadManager:
         filename: Optional[str] = None,
         expected_sha256: Optional[str] = None,
         max_connections: int = 16,
-        initial_connections: int = 4,
+        initial_connections: int = 8,
         adaptive_enabled: bool = True,
         speed_limit_bps: int = 0,
         custom_headers: Optional[Dict[str, str]] = None,

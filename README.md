@@ -1,7 +1,7 @@
-# Happydownload v2.0.0
+# Happydownload v2.1.0
 
 <p align="center">
-  <img src="LOGO/Happydownload%20Neon%20Open-Source%20Banner.png" alt="Happydownload v2.0.0 — Adaptive Multi-Stream 50+ GB & 4K Video Engine • Developed by Aswin Lal S Y" width="100%" />
+  <img src="LOGO/Happydownload%20Neon%20Open-Source%20Banner.png" alt="Happydownload v2.1.0 — Adaptive Multi-Stream 50+ GB & 4K Video Engine • Developed by Aswin Lal S Y" width="100%" />
 </p>
 
 <p align="center">
@@ -11,12 +11,19 @@
 **Adaptive Multi-Stream 50+ GB File & 4K Web Video Download Engine**  
 *Architected & Developed by **Aswin Lal S Y***
 
-[![Version](https://img.shields.io/badge/version-2.0.0-38bdf8.svg)](https://github.com/aswinlal1904/Happydownload/releases)
+[![Version](https://img.shields.io/badge/version-2.1.0-38bdf8.svg)](https://github.com/aswinlal1904/Happydownload/releases)
 [![PyPI](https://img.shields.io/badge/pypi-happydownload-0ea5e9.svg)](https://pypi.org/project/happydownload/)
 [![Python](https://img.shields.io/badge/python-3.10%2B-10b981.svg)](https://www.python.org/)
 [![License: MIT](https://img.shields.io/badge/License-MIT-a78bfa.svg)](LICENSE)
 
 Happydownload is a crash-proof, adaptive multi-connection download engine engineered to download **massive 50+ GB movie/archive files**, **HLS (`.m3u8`) streams**, and **web videos from 1,500+ platforms** (YouTube, Instagram Reels/Posts, TikTok, X/Twitter, Vimeo, Dailymotion, Reddit, and generic HTML5 video pages) at maximum possible bandwidth without data loss.
+
+### What's New in v2.1.0
+- **Major Download Speed Boost:** Eliminated mid-stream NTFS `fsync` stalls, cached the shared TLS `SSLContext`, expanded socket receive buffers to 4 MiB, raised initial connections to 8, and sped up adaptive hill-climbing scaling.
+- **Real Windows File Explorer Folder Picker:** Uses native COM `IFileOpenDialog` in the foreground (no legacy WinForms dialog), and automatically routes `pip install happydownload` defaults to `~/Downloads/Happydownload` and `%LOCALAPPDATA%/Happydownload/data`.
+- **Single-Click Open Folder:** Uses Shell `SHOpenFolderAndSelectItems` for clean Explorer focusing and prevents 500 ms SSE DOM thrashing so clicks are never dropped.
+- **Branded Completion Notifications:** Windows Toast & browser notifications now display the Happydownload logo and human-readable file sizes (`GB`/`MB`/`KB`).
+- **One-Time Update Acknowledgement:** After installing a new version, Happydownload shows a concise "What's New" notice once per version and persists acknowledgement in SQLite.
 
 ---
 
@@ -140,6 +147,6 @@ python -m unittest discover -s tests -v
 ## Project Metadata & Credits
 
 - **Project:** Happydownload
-- **Version:** `v2.0.0`
+- **Version:** `v2.1.0`
 - **Architect & Developer:** **Aswin Lal S Y**
 - **License:** [MIT License](LICENSE)

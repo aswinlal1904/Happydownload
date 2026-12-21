@@ -8,6 +8,7 @@ import os
 import re
 import socket
 import ssl
+import threading
 from typing import Dict, Optional, Tuple
 from urllib.parse import unquote, urljoin, urlparse
 
@@ -19,6 +20,19 @@ TRANSIENT_CODES = {408, 500, 502, 504, 520, 521, 522, 523, 524}
 LINK_EXPIRED_CODES = {401, 403, 410}
 
 _INVALID_FILENAME_CHARS = re.compile(r'[<>:"/\\|?*\x00-\x1f]')
+
+_DEFAULT_SSL_CTX: Optional[ssl.SSLContext] = None
+_SSL_CTX_LOCK = threading.Lock()
+
+
+def _get_default_ssl_context() -> ssl.SSLContext:
+    """Return a shared SSLContext so HTTPS workers don't reload the OS cert store per socket."""
+    global _DEFAULT_SSL_CTX
+    if _DEFAULT_SSL_CTX is None:
+        with _SSL_CTX_LOCK:
+            if _DEFAULT_SSL_CTX is None:
+                _DEFAULT_SSL_CTX = ssl.create_default_context()
+    return _DEFAULT_SSL_CTX
 
 
 class DownloadError(Exception):
@@ -141,7 +155,7 @@ def _make_connection(
     if not host:
         raise FatalDownloadError(f"Invalid URL host: {parsed_url.geturl()}")
     if scheme == "https":
-        ctx = ssl_context or ssl.create_default_context()
+        ctx = ssl_context or _get_default_ssl_context()
         port = parsed_url.port or 443
         return http.client.HTTPSConnection(host, port=port, timeout=timeout, context=ctx)
     if scheme == "http":
@@ -160,9 +174,12 @@ def _configure_socket(conn: http.client.HTTPConnection) -> None:
     except OSError:
         pass
     try:
-        sock.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 1024 * 1024)
+        sock.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 4 * 1024 * 1024)
     except OSError:
-        pass
+        try:
+            sock.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 1024 * 1024)
+        except OSError:
+            pass
 
 
 def _parse_retry_after(headers: Dict[str, str]) -> Optional[float]:

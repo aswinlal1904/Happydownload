@@ -10,6 +10,8 @@
     initializedCompletions: false,
     queueFilter: "all",
     queueSearch: "",
+    lastListHtml: "",
+    openingFolders: new Set(),
   };
 
   const els = {
@@ -70,6 +72,13 @@
     clearCompletedBtn: document.getElementById("clear-completed-btn"),
     inspectorBadge: document.getElementById("inspector-badge"),
     inspectorBody: document.getElementById("inspector-body"),
+    versionBadge: document.getElementById("version-badge"),
+    footerVersion: document.getElementById("footer-version"),
+    whatsNewModal: document.getElementById("whats-new-modal"),
+    whatsNewVersion: document.getElementById("whats-new-version"),
+    whatsNewAuthor: document.getElementById("whats-new-author"),
+    whatsNewList: document.getElementById("whats-new-list"),
+    whatsNewOkBtn: document.getElementById("whats-new-ok-btn"),
   };
 
   function fmtBytes(bytes) {
@@ -158,6 +167,9 @@
     if ("Notification" in window && Notification.permission === "granted") {
       new Notification("Happydownload Complete", {
         body: `${item.filename} (${fmtBytes(item.total_bytes)})`,
+        icon: "/logo.png",
+        badge: "/favicon.ico",
+        tag: `happydl-${item.id}`,
       });
     }
   }
@@ -260,6 +272,21 @@
   async function initInfo() {
     try {
       const info = await api("/api/info");
+      if (info.version) {
+        const vText = `v${info.version}`;
+        if (els.versionBadge) els.versionBadge.textContent = vText;
+        if (els.footerVersion) els.footerVersion.textContent = vText;
+        document.title = `Happydownload ${vText} — Adaptive 50+ GB & 4K Video Downloader`;
+      }
+      if (info.show_whats_new && els.whatsNewModal && els.whatsNewList) {
+        if (els.whatsNewVersion && info.version) els.whatsNewVersion.textContent = `v${info.version}`;
+        if (els.whatsNewAuthor && info.author) els.whatsNewAuthor.textContent = info.author;
+        const notes = Array.isArray(info.release_highlights) ? info.release_highlights : [];
+        els.whatsNewList.innerHTML = notes.map((n) => `<li>${escapeHtml(n)}</li>`).join("");
+        els.whatsNewModal.classList.remove("hidden");
+        // Acknowledge immediately so this update notice is strictly shown only once per version
+        api("/api/version/acknowledge", { method: "POST", body: "{}" }).catch(() => {});
+      }
       state.defaultDir = info.default_download_dir;
       els.destInput.value = info.default_download_dir;
       if (info.disk) {
@@ -351,8 +378,12 @@
     if (els.clearCompletedBtn) els.clearCompletedBtn.classList.toggle("hidden", !hasDone);
 
     if (state.downloads.length === 0) {
-      els.downloadsList.innerHTML =
+      const emptyHtml =
         '<div class="empty-state">Paste a link above to start a crash-proof, adaptive multi-stream download.</div>';
+      if (state.lastListHtml !== emptyHtml) {
+        els.downloadsList.innerHTML = emptyHtml;
+        state.lastListHtml = emptyHtml;
+      }
       return;
     }
 
@@ -375,12 +406,15 @@
     });
 
     if (filtered.length === 0) {
-      els.downloadsList.innerHTML =
-        '<div class="empty-state">No downloads match the current filter.</div>';
+      const noneHtml = '<div class="empty-state">No downloads match the current filter.</div>';
+      if (state.lastListHtml !== noneHtml) {
+        els.downloadsList.innerHTML = noneHtml;
+        state.lastListHtml = noneHtml;
+      }
       return;
     }
 
-    els.downloadsList.innerHTML = filtered
+    const nextHtml = filtered
       .map((d) => {
         const active = d.id === state.selectedId ? "selected" : "";
         const totalStr = d.total_bytes ? fmtBytes(d.total_bytes) : "Unknown size";
@@ -430,6 +464,10 @@
         `;
       })
       .join("");
+    if (nextHtml !== state.lastListHtml) {
+      els.downloadsList.innerHTML = nextHtml;
+      state.lastListHtml = nextHtml;
+    }
   }
 
   function drawChart(canvas, history, peakBps) {
@@ -753,7 +791,9 @@
   });
 
   els.browseBtn.addEventListener("click", async () => {
+    const prevLabel = els.browseBtn.textContent;
     els.browseBtn.disabled = true;
+    els.browseBtn.textContent = "Opening Explorer...";
     try {
       const data = await api("/api/pick-folder", {
         method: "POST",
@@ -770,6 +810,7 @@
       showFeedback(err.message);
     } finally {
       els.browseBtn.disabled = false;
+      els.browseBtn.textContent = prevLabel || "Browse";
     }
   });
 
@@ -1078,6 +1119,26 @@
       const id = btn.dataset.id;
       const act = btn.dataset.act;
       try {
+        if (act === "open-folder") {
+          if (state.openingFolders.has(id)) return;
+          state.openingFolders.add(id);
+          const origText = btn.textContent;
+          btn.disabled = true;
+          btn.textContent = "Opening...";
+          try {
+            await api(`/api/downloads/${id}/open-folder`, { method: "POST", body: "{}" });
+          } finally {
+            setTimeout(() => {
+              state.openingFolders.delete(id);
+              const liveBtn = els.downloadsList.querySelector(`button[data-act="open-folder"][data-id="${id}"]`);
+              if (liveBtn) {
+                liveBtn.disabled = false;
+                liveBtn.textContent = origText || "Open Folder";
+              }
+            }, 1500);
+          }
+          return;
+        }
         if (act === "delete") {
           await api(`/api/downloads/${id}/delete`, {
             method: "POST",
@@ -1190,6 +1251,25 @@
       els.sseText.textContent = "Reconnecting...";
     };
   }
+
+  function dismissWhatsNew() {
+    if (els.whatsNewModal && !els.whatsNewModal.classList.contains("hidden")) {
+      els.whatsNewModal.classList.add("hidden");
+      api("/api/version/acknowledge", { method: "POST", body: "{}" }).catch(() => {});
+    }
+  }
+
+  if (els.whatsNewOkBtn) {
+    els.whatsNewOkBtn.addEventListener("click", dismissWhatsNew);
+  }
+  if (els.whatsNewModal) {
+    els.whatsNewModal.addEventListener("click", (e) => {
+      if (e.target === els.whatsNewModal) dismissWhatsNew();
+    });
+  }
+  document.addEventListener("keydown", (e) => {
+    if (e.key === "Escape") dismissWhatsNew();
+  });
 
   initInfo();
   connectSSE();

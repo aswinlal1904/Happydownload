@@ -4,11 +4,11 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "happydownload"
-version = "2.0.0"
+version = "2.1.0"
 description = "Adaptive multi-stream 50+ GB file & 4K web video downloader with NTFS sparse I/O and SQLite WAL resilience."
 readme = "README.md"
 requires-python = ">=3.10"
-license = { text = "MIT" }
+license = "MIT"
 authors = [
   { name = "Aswin Lal S Y" }
 ]
@@ -20,7 +20,6 @@ classifiers = [
   "Environment :: Console",
   "Intended Audience :: End Users/Desktop",
   "Intended Audience :: Developers",
-  "License :: OSI Approved :: MIT License",
   "Operating System :: Microsoft :: Windows",
   "Operating System :: POSIX :: Linux",
   "Operating System :: MacOS",
